@@ -1,0 +1,28 @@
+# Local development only: the API and Redis on your computer.
+#   SECRET_KEY=$(openssl rand -hex 32) docker compose -f compose.dev.yaml up --build
+# Then open http://localhost:8000. When deployed, the platform builds the Dockerfile and attaches its own Redis,
+# which sets REDIS_URL.
+# Never used to deploy. It is named compose.dev.yaml, not compose.yaml, so a repository scan never takes it for
+# the app's deploy file and the app always builds from its Dockerfile.
+services:
+  api:
+    build: .
+    environment:
+      REDIS_URL: redis://cache:6379/0
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY}
+    ports:
+      - "8000:8000"
+    depends_on:
+      cache:
+        condition: service_healthy
+  cache:
+    image: redis:8-alpine
+    volumes:
+      - cache-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  cache-data:

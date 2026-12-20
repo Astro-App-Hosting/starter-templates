@@ -1,0 +1,32 @@
+# Local development only: the app and a PostgreSQL database on your computer, with a fixed local password.
+#   SESSION_SECRET=$(openssl rand -hex 32) docker compose -f compose.dev.yaml up --build
+# Then open http://localhost:3000. When deployed, the platform builds the Dockerfile and attaches its own
+# database, which sets DATABASE_URL.
+# Never used to deploy. It is named compose.dev.yaml, not compose.yaml, so a repository scan never takes it for
+# the app's deploy file and the app always builds from its Dockerfile.
+services:
+  web:
+    build: .
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  db-data:

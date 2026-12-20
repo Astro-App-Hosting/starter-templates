@@ -1,0 +1,17 @@
+{
+  "name": "discord-bot-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small Discord bot with discord.js and two slash commands, ready to deploy from its Dockerfile.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"src/**/*.test.js\""
+  },
+  "dependencies": {
+    "discord.js": "14.27.0"
+  }
+}

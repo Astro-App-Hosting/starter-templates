@@ -1,0 +1,17 @@
+{
+  "name": "telegram-bot-grammy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small Telegram bot with grammY, long polling by default or a webhook, ready to deploy from its Dockerfile.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"src/**/*.test.js\""
+  },
+  "dependencies": {
+    "grammy": "1.46.0"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "nextjs-postgres",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Next.js app with a PostgreSQL database, ready to deploy from its Dockerfile.",
+  "engines": {
+    "node": ">=20.9"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "migrate": "node scripts/migrate.mjs",
+    "test": "node --test \"lib/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "next": "16.4.0",
+    "pg": "8.23.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  }
+}
