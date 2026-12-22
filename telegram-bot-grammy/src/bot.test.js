@@ -3,8 +3,9 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { Bot, GrammyError, HttpError } from "grammy";
-import { main, TOKEN_REJECTED, WEBHOOK_PATH, webhookServer } from "./app.js";
+import { heartbeatTransformer, main, TOKEN_REJECTED, WEBHOOK_PATH, webhookHealthy, webhookServer } from "./app.js";
 import { createBot, describeError, HELP_TEXT, startText } from "./bot.js";
+import { createHeartbeat, every } from "./heartbeat.js";
 import { loadSettings, SettingsError } from "./settings.js";
 
 const TOKEN = "123456:test-token-not-real";
@@ -156,4 +157,115 @@ test("the webhook server answers only Telegram's requests", async () => {
 
 test("the bot class is grammY's", () => {
   assert.ok(createBot(TOKEN) instanceof Bot);
+});
+
+// ---------------------------------------------------------------- the heartbeat
+
+function recorder() {
+  const lines = [];
+  const clock = { now: 1000 };
+  const beat = createHeartbeat({ write: (line) => lines.push(line), now: () => clock.now });
+  return { lines, clock, beat };
+}
+
+test("the heartbeat is one fixed line, at most once a minute", () => {
+  const { lines, clock, beat } = recorder();
+  assert.equal(beat("getUpdates"), true);
+  clock.now += 30_000;
+  assert.equal(beat("getUpdates"), false);
+  clock.now += 31_000;
+  assert.equal(beat("update"), true);
+  assert.deepEqual(lines, ["bot-heartbeat getUpdates", "bot-heartbeat update"]);
+  assert.ok(!lines.join("\n").includes(TOKEN));
+});
+
+test("each answer to getUpdates is a heartbeat, nothing else is", async () => {
+  const beats = [];
+  const transformer = heartbeatTransformer((what) => beats.push(what));
+  await transformer(async () => ({ ok: true, result: [] }), "getUpdates", {});
+  await transformer(async () => ({ ok: false, error_code: 409, description: "Conflict" }), "getUpdates", {});
+  await transformer(async () => ({ ok: true, result: true }), "sendMessage", {});
+  assert.deepEqual(beats, ["getUpdates"]);
+});
+
+test("long polling beats on getUpdates", async () => {
+  const beats = [];
+  const { bot } = offlineBot(TOKEN, (method) => ({ ok: true, result: method === "getUpdates" ? [] : true }));
+  const code = await main({ TELEGRAM_BOT_TOKEN: TOKEN }, { makeBot: () => Object.assign(bot, { start: async () => {} }), beat: (what) => beats.push(what) });
+  assert.equal(code, 0);
+  await bot.api.getUpdates({ offset: 0, timeout: 0 });
+  assert.deepEqual(beats, ["getUpdates"]);
+});
+
+test("a webhook is healthy when it is ours and Telegram could deliver to it lately", () => {
+  const url = `https://bot.example.net${WEBHOOK_PATH}`;
+  assert.equal(webhookHealthy({ url }, url, 1000), true);
+  assert.equal(webhookHealthy({ url, last_error_date: 1000 - 30 }, url, 1000), false);
+  assert.equal(webhookHealthy({ url, last_error_date: 1000 - 300 }, url, 1000), true);
+  assert.equal(webhookHealthy({ url: "https://elsewhere.example.net/telegram" }, url, 1000), false);
+  assert.equal(webhookHealthy({ url: "" }, url, 1000), false);
+});
+
+test("webhook mode beats once the webhook is set and watches it until the server closes", async () => {
+  const out = quietConsole();
+  const beats = [];
+  let check;
+  let stopped = 0;
+  const { bot } = offlineBot(TOKEN, (method) => ({ ok: true, result: method === "getWebhookInfo" ? { url: `https://bot.example.net${WEBHOOK_PATH}`, pending_update_count: 0, has_custom_certificate: false } : true }));
+  let server;
+  const code = await main(
+    { ...WEBHOOK, PORT: "18081" },
+    {
+      makeBot: () => Object.assign(bot, { init: async () => {} }),
+      opened: (s) => (server = s),
+      beat: (what) => beats.push(what),
+      watch: (fn, beat, what) => {
+        check = { fn, beat, what };
+        return () => void stopped++;
+      },
+    },
+  ).finally(() => out.restore());
+  assert.equal(code, 0);
+  assert.deepEqual(beats, ["webhook"]);
+  assert.equal(check.what, "webhook");
+  assert.equal(await check.fn(), true);
+  await new Promise((resolve) => server.close(resolve));
+  assert.equal(stopped, 1);
+});
+
+test("the webhook server beats on each update it handles, never on a refused request", async () => {
+  const beats = [];
+  const { bot } = offlineBot();
+  const server = webhookServer(bot, "s3cr3t_-x", (what) => beats.push(what));
+  servers.push(server);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (headers) => fetch(`${base}${WEBHOOK_PATH}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(update("hi", 11)) });
+  assert.equal((await post({ "x-telegram-bot-api-secret-token": "wrong" })).status, 401);
+  assert.deepEqual(beats, []);
+  assert.equal((await post({ "x-telegram-bot-api-secret-token": "s3cr3t_-x" })).status, 200);
+  assert.deepEqual(beats, ["update"]);
+});
+
+test("the watch checks now and then and beats only on a good answer", async () => {
+  const beats = [];
+  let tick;
+  let cleared = 0;
+  const answers = [true, false];
+  const stop = every(
+    async () => {
+      const next = answers.shift();
+      if (next === undefined) throw new Error("network");
+      return next;
+    },
+    (what) => beats.push(what),
+    "webhook",
+    { setTimer: (fn, ms) => ((tick = fn), { ms }), clearTimer: () => void cleared++ },
+  );
+  await tick();
+  await tick();
+  await tick(); // a failed check only skips the beat
+  stop();
+  assert.deepEqual(beats, ["webhook"]);
+  assert.equal(cleared, 1);
 });

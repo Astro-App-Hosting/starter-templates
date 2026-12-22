@@ -6,13 +6,25 @@ Run with ``python -m bot.main``. Long polling by default; webhook mode when ``WE
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import sys
+from http import HTTPStatus
 
 from telegram import Update
 from telegram.error import InvalidToken
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    TypeHandler,
+    filters,
+)
+from telegram.request import HTTPXRequest
 
+from .heartbeat import Heartbeat, watch_webhook
 from .settings import TOKEN_NAME, Settings, SettingsError, load
 
 logger = logging.getLogger("bot")
@@ -66,8 +78,52 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Error while handling an update", exc_info=context.error)
 
 
-def build_application(settings: Settings) -> Application:
-    application = Application.builder().token(settings.token).build()
+class HeartbeatRequest(HTTPXRequest):
+    """The connection long polling asks Telegram for updates on: each answer Telegram gives (a getUpdates that
+    succeeded, with or without new messages) is a heartbeat (see ``bot/heartbeat.py``)."""
+
+    def __init__(self, heartbeat: Heartbeat, **kwargs):
+        super().__init__(**kwargs)
+        self.heartbeat = heartbeat
+
+    async def do_request(self, *args, **kwargs) -> tuple[int, bytes]:
+        code, payload = await super().do_request(*args, **kwargs)
+        if code == HTTPStatus.OK:
+            self.heartbeat.beat("getUpdates")
+        return code, payload
+
+
+def build_application(settings: Settings, heartbeat: Heartbeat | None = None) -> Application:
+    heartbeat = heartbeat or Heartbeat()
+    builder = Application.builder().token(settings.token)
+    # the getUpdates connection, as python-telegram-bot makes it by default (one connection), with the heartbeat
+    builder.get_updates_request(HeartbeatRequest(heartbeat, connection_pool_size=1))
+    if settings.mode == "webhook":
+        watch: dict[str, asyncio.Task] = {}
+
+        async def watch_start(application: Application) -> None:
+            watch["task"] = asyncio.create_task(
+                watch_webhook(
+                    application.bot.get_webhook_info,
+                    f"{settings.webhook_url}/{WEBHOOK_PATH}",
+                    heartbeat,
+                )
+            )
+
+        async def watch_stop(application: Application) -> None:
+            task = watch.pop("task", None)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        builder.post_init(watch_start).post_stop(watch_stop)
+    application = builder.build()
+
+    async def beat_on_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        heartbeat.beat("update")  # an update came in (by webhook or polling); the handlers below answer it
+
+    application.add_handler(TypeHandler(Update, beat_on_update), group=-1)
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, echo))

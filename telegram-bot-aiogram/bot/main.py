@@ -7,17 +7,21 @@ Run with ``python -m bot.main``. Long polling by default; webhook mode when ``WE
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sys
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.filters import Command, CommandStart
+from aiogram.methods import GetUpdates
 from aiogram.types import Message
 from aiogram.utils.token import TokenValidationError
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
+from .heartbeat import Heartbeat, watch_webhook
 from .settings import TOKEN_NAME, Settings, SettingsError, load
 
 logger = logging.getLogger("bot")
@@ -67,13 +71,39 @@ async def echo(message: Message) -> None:
     await message.answer(message.text)
 
 
-def build_dispatcher() -> Dispatcher:
+class HeartbeatMiddleware(BaseRequestMiddleware):
+    """Each answer Telegram gives to long polling's getUpdates (with or without new messages) is a heartbeat (see
+    ``bot/heartbeat.py``). aiogram raises on a refused request, so only an answer gets this far."""
+
+    def __init__(self, heartbeat: Heartbeat):
+        self.heartbeat = heartbeat
+
+    async def __call__(self, make_request, bot, method):
+        response = await make_request(bot, method)
+        if isinstance(method, GetUpdates) and response.ok:
+            self.heartbeat.beat("getUpdates")
+        return response
+
+
+def beat_on_update(heartbeat: Heartbeat):
+    """An update came in (by webhook or polling): a heartbeat, then the handlers answer it."""
+
+    async def middleware(handler, event, data):
+        heartbeat.beat("update")
+        return await handler(event, data)
+
+    return middleware
+
+
+def build_dispatcher(heartbeat: Heartbeat | None = None) -> Dispatcher:
     """A new dispatcher with the bot's handlers (a router is attached to one dispatcher only)."""
     router = Router()
     router.message.register(start, CommandStart())
     router.message.register(help_command, Command("help"))
     router.message.register(echo, F.text)
     dispatcher = Dispatcher()
+    if heartbeat is not None:
+        dispatcher.update.outer_middleware(beat_on_update(heartbeat))
     dispatcher.include_router(router)
     return dispatcher
 
@@ -85,11 +115,28 @@ async def run_polling(bot: Bot, dispatcher: Dispatcher) -> None:
     await dispatcher.start_polling(bot)
 
 
-def run_webhook(bot: Bot, dispatcher: Dispatcher, settings: Settings) -> None:
+def run_webhook(
+    bot: Bot, dispatcher: Dispatcher, settings: Settings, heartbeat: Heartbeat | None = None
+) -> None:
+    heartbeat = heartbeat or Heartbeat()
+    url = f"{settings.webhook_url}{WEBHOOK_PATH}"
+    watch: dict[str, asyncio.Task] = {}
+
     async def on_startup(bot: Bot) -> None:
-        await bot.set_webhook(f"{settings.webhook_url}{WEBHOOK_PATH}", secret_token=settings.webhook_secret)
+        await bot.set_webhook(url, secret_token=settings.webhook_secret)
+        heartbeat.beat("webhook")
+        # nothing comes back from Telegram while nobody writes to the bot: ask about the webhook now and then
+        watch["task"] = asyncio.create_task(watch_webhook(bot.get_webhook_info, url, heartbeat))
+
+    async def on_shutdown(bot: Bot) -> None:
+        task = watch.pop("task", None)
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     dispatcher.startup.register(on_startup)
+    dispatcher.shutdown.register(on_shutdown)
     app = web.Application()
     SimpleRequestHandler(dispatcher=dispatcher, bot=bot, secret_token=settings.webhook_secret).register(
         app, path=WEBHOOK_PATH
@@ -108,10 +155,12 @@ def main(env=None) -> int:
         return 1
     configure_logging(settings.token)
     try:
+        heartbeat = Heartbeat()
         bot = Bot(token=settings.token)
-        dispatcher = build_dispatcher()
+        bot.session.middleware(HeartbeatMiddleware(heartbeat))
+        dispatcher = build_dispatcher(heartbeat)
         if settings.mode == "webhook":
-            run_webhook(bot, dispatcher, settings)
+            run_webhook(bot, dispatcher, settings, heartbeat)
         else:
             asyncio.run(run_polling(bot, dispatcher))
     except (TokenValidationError, TelegramUnauthorizedError):

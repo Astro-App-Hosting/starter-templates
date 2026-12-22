@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { Client, DiscordjsError, DiscordjsErrorCodes, Events, GatewayCloseCodes, GatewayIntentBits, Routes } from "discord.js";
-import { describeError, INTENTS_REFUSED, main, TOKEN_REJECTED } from "./app.js";
+import { describeError, GATEWAY_CHECK_SECONDS, gatewayAcknowledged, INTENTS_REFUSED, main, TOKEN_REJECTED } from "./app.js";
 import { answer, COMMANDS, createClient, handleInteraction, registerCommands } from "./bot.js";
 import { loadSettings, SettingsError } from "./settings.js";
 
@@ -30,7 +30,14 @@ function fakeClient(login) {
 // ---------------------------------------------------------------- settings
 
 test("the token is needed and named when missing", () => {
-  assert.deepEqual(loadSettings({ DISCORD_TOKEN: ` ${TOKEN} ` }), { token: TOKEN, registerCommands: true });
+  assert.deepEqual(loadSettings({ DISCORD_TOKEN: ` ${TOKEN} ` }), {
+    token: TOKEN,
+    registerCommands: true,
+    mode: "gateway",
+    webhookUrl: "",
+    publicKey: "",
+    port: 8080,
+  });
   for (const env of [{}, { DISCORD_TOKEN: "" }, { DISCORD_TOKEN: " " }]) {
     assert.throws(() => loadSettings(env), (err) => err instanceof SettingsError && /DISCORD_TOKEN/.test(err.message));
   }
@@ -117,4 +124,69 @@ test("a close it cannot recover from says why and stops", async () => {
 
 test("errors are written without the token", () => {
   assert.equal(describeError(new Error(`bad ${TOKEN}`), TOKEN), "Error: bad [token hidden]");
+});
+
+// ---------------------------------------------------------------- the heartbeat
+
+test("a heartbeat Discord acknowledged on any shard is newer than the last look", () => {
+  const shards = new Map([
+    [0, { id: 0, lastPingTimestamp: -1 }],
+    [1, { id: 1, lastPingTimestamp: -1 }],
+  ]);
+  const client = { ws: { shards } };
+  const seen = new Map();
+  assert.equal(gatewayAcknowledged(client, seen), false); // none yet
+  shards.get(1).lastPingTimestamp = 5000;
+  assert.equal(gatewayAcknowledged(client, seen), true);
+  assert.equal(gatewayAcknowledged(client, seen), false); // the same one again
+  shards.get(0).lastPingTimestamp = 6000;
+  assert.equal(gatewayAcknowledged(client, seen), true);
+  assert.equal(gatewayAcknowledged(fakeClient(async () => TOKEN), seen), false); // no gateway yet
+});
+
+test("the gateway bot beats when ready and on each acknowledged heartbeat, and stops looking when it stops", async () => {
+  const out = quietConsole();
+  const beats = [];
+  let watched;
+  let stopped = 0;
+  let client;
+  const code = await main(
+    { DISCORD_TOKEN: TOKEN, REGISTER_COMMANDS: "false" },
+    {
+      makeClient: () => (client = Object.assign(fakeClient(async () => TOKEN), { ws: { shards: new Map([[0, { id: 0, lastPingTimestamp: -1 }]]) } })),
+      beat: (what) => beats.push(what),
+      watch: (check, beat, what, options) => {
+        watched = { check, what, options };
+        return () => void stopped++;
+      },
+    },
+  );
+  assert.equal(code, 0);
+  client.emit(Events.ClientReady, { user: { tag: "bot#0001" }, application: { id: "1234" } });
+  assert.deepEqual(beats, ["ready"]);
+  assert.equal(watched.what, "gateway");
+  assert.equal(watched.options.everySeconds, GATEWAY_CHECK_SECONDS);
+  assert.equal(await watched.check(), false);
+  client.ws.shards.get(0).lastPingTimestamp = 1234;
+  assert.equal(await watched.check(), true);
+  client.emit(Events.ShardDisconnect, { code: GatewayCloseCodes.AuthenticationFailed }, 0);
+  out.restore();
+  assert.equal(stopped, 1);
+  process.exitCode = 0;
+});
+
+test("a token refused at login stops the heartbeat's look too", async () => {
+  const out = quietConsole();
+  let stopped = 0;
+  const code = await main(
+    { DISCORD_TOKEN: TOKEN },
+    {
+      makeClient: () => fakeClient(async () => { throw new DiscordjsError(DiscordjsErrorCodes.TokenInvalid); }),
+      beat: () => true,
+      watch: () => () => void stopped++,
+    },
+  );
+  out.restore();
+  assert.equal(code, 1);
+  assert.equal(stopped, 1);
 });

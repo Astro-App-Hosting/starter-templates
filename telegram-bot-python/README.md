@@ -12,6 +12,7 @@ Telegram sends each message to that address.
 | Path | What it does |
 |---|---|
 | `bot/main.py` | The handlers (`/start`, `/help`, echo), the error handler and how the bot starts (polling or webhook) |
+| `bot/heartbeat.py` | The heartbeat line the hosting platform reads (see Heartbeat below) |
 | `bot/settings.py` | Reads the variables; stops with a clear message when the token is missing or a setting is wrong |
 | `tests/` | Tests that need no Telegram connection: `pip install --require-hashes -r requirements-dev.txt && pytest` |
 | `requirements.in`, `requirements-dev.in` | The packages you choose, each at one version |
@@ -48,6 +49,19 @@ address holds the token.
   registers the webhook with Telegram when it starts. Switching back to long polling is emptying `WEBHOOK_URL`:
   polling removes the webhook when it starts.
 
+## Heartbeat
+
+After each time the bot hears back from Telegram, it writes one line to its output, at most once a minute:
+`bot-heartbeat getUpdates` with long polling (each answer to getUpdates, with or without new messages),
+`bot-heartbeat update` for an update it handles, and `bot-heartbeat webhook` with a webhook (once it is set, then
+each minute while Telegram reports it delivers to it: nothing comes back from Telegram while nobody writes to the bot).
+The line holds that one word: never the token or a message.
+
+The hosting platform reads the newest heartbeat in the bot's output, and the bot's page says "Not answering" when
+there has been none for a few minutes while the process runs (stuck, or cut off from Telegram). Only the time the line
+was written counts. If you take the heartbeat out, the page says "No heartbeat reported" instead, and only the process
+state shows.
+
 ## Run it on your computer
 
 ```sh
@@ -70,7 +84,8 @@ uv pip compile requirements-dev.in --universal --python-version 3.13 --generate-
 ## Deploy
 
 The app builds with its Dockerfile. With long polling it has no address, no port and no health check: it counts as
-running while its process runs, and it starts again by itself after a crash, a restart of the server or a redeploy.
+running while its process runs (its page also says whether its heartbeat, above, is recent), and it starts again by
+itself after a crash, a restart of the server or a redeploy.
 
 ## Rules
 

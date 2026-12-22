@@ -10,6 +10,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramUnauthorizedError
 
 from bot import main as bot_main
+from bot.heartbeat import Heartbeat, watch_webhook, webhook_healthy
 from bot.settings import SettingsError, load
 
 TOKEN = "123456:test-token-not-real"
@@ -149,3 +150,118 @@ def test_log_lines_never_show_the_token():
         record = logging.LogRecord("aiogram", logging.ERROR, __file__, 1, "token %s", (TOKEN,), sys.exc_info())
     text = formatter.format(record)
     assert TOKEN not in text and "[token hidden]" in text
+
+
+# ---------------------------------------------------------------- the heartbeat
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _heartbeat():
+    lines, clock = [], Clock()
+    return Heartbeat(write=lines.append, clock=clock), lines, clock
+
+
+def test_the_heartbeat_is_one_fixed_line_at_most_once_a_minute():
+    heartbeat, lines, clock = _heartbeat()
+    assert heartbeat.beat("getUpdates") and lines == ["bot-heartbeat getUpdates"]
+    clock.now += 30
+    assert not heartbeat.beat("getUpdates")
+    clock.now += 31
+    assert heartbeat.beat("update")
+    assert lines == ["bot-heartbeat getUpdates", "bot-heartbeat update"]
+    assert not any(TOKEN in line for line in lines)
+
+
+def test_each_answer_to_getupdates_is_a_heartbeat():
+    heartbeat, lines, clock = _heartbeat()
+    middleware = bot_main.HeartbeatMiddleware(heartbeat)
+
+    async def answered(bot, method):
+        return MagicMock(ok=True)
+
+    asyncio.run(middleware(answered, MagicMock(), bot_main.GetUpdates()))
+    clock.now += 120
+    asyncio.run(middleware(answered, MagicMock(), MagicMock()))  # another method: not long polling's answer
+    assert lines == ["bot-heartbeat getUpdates"]
+
+
+def test_the_bot_beats_on_getupdates_and_on_every_update(started, monkeypatch):
+    made, bots = [], []
+    real = bot_main.build_dispatcher
+
+    class Recorded(Bot):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            bots.append(self)
+
+    monkeypatch.setattr(bot_main, "Bot", Recorded)
+    monkeypatch.setattr(bot_main, "build_dispatcher", lambda heartbeat=None: made.append(real(heartbeat)) or made[-1])
+    assert bot_main.main({"TELEGRAM_BOT_TOKEN": TOKEN}) == 0
+    plain = len(real().update.outer_middleware)
+    assert len(made[0].update.outer_middleware) == plain + 1
+    assert any(isinstance(m, bot_main.HeartbeatMiddleware) for m in bots[0].session.middleware)
+    heartbeat, lines, _ = _heartbeat()
+    handled = AsyncMock(return_value="done")
+    result = asyncio.run(bot_main.beat_on_update(heartbeat)(handled, MagicMock(), {}))
+    assert result == "done" and lines == ["bot-heartbeat update"]
+
+
+@pytest.mark.parametrize(
+    ("url", "error_at", "healthy"),
+    [
+        ("https://bot.example.net/telegram", None, True),
+        ("https://bot.example.net/telegram", 1000 - 30, False),
+        ("https://bot.example.net/telegram", 1000 - 300, True),
+        ("https://elsewhere.example.net/telegram", None, False),
+        ("", None, False),
+    ],
+)
+def test_a_webhook_is_healthy_when_it_is_ours_and_telegram_could_deliver(url, error_at, healthy):
+    assert webhook_healthy(url, error_at, "https://bot.example.net/telegram", now=1000) is healthy
+
+
+def test_with_a_webhook_the_bot_asks_telegram_about_it_every_minute():
+    heartbeat, lines, _ = _heartbeat()
+    waits = []
+
+    async def info():
+        return MagicMock(url="https://bot.example.net/telegram", last_error_date=None)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 2:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(watch_webhook(info, "https://bot.example.net/telegram", heartbeat, sleep=sleep))
+    assert lines == ["bot-heartbeat webhook"] and waits == [60, 60]
+
+
+def test_webhook_mode_beats_once_set_and_watches_until_it_stops(monkeypatch, started):
+    monkeypatch.setattr(Bot, "set_webhook", AsyncMock(return_value=True))
+    watched = []
+
+    async def watch(get_info, url, beating):
+        watched.append(url)
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(bot_main, "watch_webhook", watch)
+    heartbeat, lines, _ = _heartbeat()
+    bot = Bot(token=TOKEN)
+    dispatcher = bot_main.build_dispatcher(heartbeat)
+    bot_main.run_webhook(bot, dispatcher, load(WEBHOOK), heartbeat)
+
+    async def run():
+        await dispatcher.emit_startup(bot=bot)
+        await asyncio.sleep(0)
+        await dispatcher.emit_shutdown(bot=bot)  # cancels the watch
+
+    asyncio.run(run())
+    assert lines == ["bot-heartbeat webhook"] and watched == ["https://bot.example.net/telegram"]
